@@ -573,6 +573,7 @@ let downloadDir = '';
 let qbUser = '';
 let qbRemember = false;
 let qbPassEnc = '';
+let lastVersion = '';
 
 function configPath() {
   return path.join(app.getPath('userData'), 'config.json');
@@ -585,6 +586,7 @@ function loadConfig() {
     if (cfg && typeof cfg.qbUser === 'string') qbUser = cfg.qbUser;
     if (cfg && typeof cfg.qbPassEnc === 'string') qbPassEnc = cfg.qbPassEnc;
     if (cfg && typeof cfg.qbRemember === 'boolean') qbRemember = cfg.qbRemember;
+    if (cfg && typeof cfg.lastVersion === 'string') lastVersion = cfg.lastVersion;
   } catch (err) {
     /* 首次运行没有配置文件 */
   }
@@ -592,7 +594,7 @@ function loadConfig() {
 
 function saveConfig() {
   try {
-    fs.writeFileSync(configPath(), JSON.stringify({ downloadDir, qbUser, qbRemember, qbPassEnc }, null, 2), 'utf8');
+    fs.writeFileSync(configPath(), JSON.stringify({ downloadDir, qbUser, qbRemember, qbPassEnc, lastVersion }, null, 2), 'utf8');
   } catch (err) {
     /* 配置写入失败不影响下载 */
   }
@@ -1848,39 +1850,143 @@ async function checkPortableUpdate() {
   return {
     tag,
     notes: data.body || '',
+    assetId: asset ? asset.id : 0,
+    assetName: asset ? asset.name : '',
     downloadUrl: asset ? asset.browser_download_url || '' : '',
   };
 }
 
-async function downloadPortableUpdate(downloadUrl, target) {
-  const res = await fetch(downloadUrl, { headers: { 'User-Agent': UA } });
-  if (!res.ok) throw new Error('下载更新失败 HTTP ' + res.status);
-  const total = Number(res.headers.get('content-length') || 0);
+// 下载通道按可靠性排序：api.github.com 稳定；github.com 域名常被污染，作为兜底并重试
+function buildUpdateUrls(info) {
+  const list = [];
+  if (info.assetId) {
+    list.push({
+      label: 'API直链',
+      url: `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/assets/${info.assetId}`,
+      headers: { Accept: 'application/octet-stream' },
+    });
+  }
+  if (info.downloadUrl) {
+    list.push({ label: 'github直链', url: info.downloadUrl, headers: {} });
+  }
+  if (info.assetName) {
+    list.push({
+      label: 'latest别名',
+      url: `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest/download/${encodeURIComponent(info.assetName)}`,
+      headers: {},
+    });
+  }
+  return list;
+}
+
+// 校验下载结果确实是 Windows 可执行文件，避免把错误页/JSON 当成 EXE
+function isExeFile(p) {
+  try {
+    const fd = fs.openSync(p, 'r');
+    const b = Buffer.alloc(2);
+    fs.readSync(fd, b, 0, 2, 0);
+    fs.closeSync(fd);
+    return b.toString('latin1') === 'MZ';
+  } catch (err) {
+    return false;
+  }
+}
+
+async function downloadFromUrl(cand, tmp, onProgress) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10 * 60 * 1000);
+  try {
+    const res = await fetch(cand.url, {
+      headers: Object.assign({ 'User-Agent': UA }, cand.headers || {}),
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const total = Number(res.headers.get('content-length') || 0);
+    const reader = res.body.getReader();
+    const fd = fs.openSync(tmp, 'w');
+    let got = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        fs.writeSync(fd, value);
+        got += value.length;
+        if (onProgress) onProgress(got, total);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (total && got !== total) throw new Error(`下载不完整 ${got}/${total} 字节`);
+    if (!isExeFile(tmp)) throw new Error('下载内容不是有效的 EXE');
+    return got;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadPortableUpdate(info, target, onProgress) {
   const tmp = target + '.new';
-  const buf = Buffer.from(await res.arrayBuffer());
-  fs.writeFileSync(tmp, buf);
-  return { tmp, bytes: buf.length, total };
+  const candidates = buildUpdateUrls(info);
+  if (!candidates.length) throw new Error('未找到可用的下载地址');
+  const errors = [];
+  for (const cand of candidates) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        try { fs.unlinkSync(tmp); } catch (e) { /* 无残留 */ }
+        const bytes = await downloadFromUrl(cand, tmp, onProgress);
+        return { tmp, bytes };
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch (e) { /* 清理半成品 */ }
+        const msg = err.name === 'AbortError' ? '连接超时' : (err.message || String(err));
+        errors.push(`${cand.label} 第${attempt}次: ${msg}`);
+        if (attempt < 2) await sleep(1200 * attempt);
+      }
+    }
+  }
+  throw new Error('所有下载通道均失败\n' + errors.join('\n'));
 }
 
 function applyPortableUpdate(tmp, target) {
-  // 用 PowerShell 等待主进程退出后替换并重启（UTF-8 BOM，中文路径无碍）
+  // 用单引号字面量传路径，避免反斜杠在 PowerShell 双引号里被当成转义
+  const ps = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+  // 等待主进程退出后替换并重启（UTF-8 BOM，中文路径无碍）
   const script = [
+    'param([switch]$Elevated)',
     '$ErrorActionPreference = "SilentlyContinue"',
-    '$src = ' + JSON.stringify(tmp),
-    '$dst = ' + JSON.stringify(target),
+    '$src = ' + ps(tmp),
+    '$dst = ' + ps(target),
     'Start-Sleep -Milliseconds 900',
-    'for ($i = 0; $i -lt 60; $i++) {',
+    // 最多等待 60 秒，直到原 EXE 释放文件锁
+    'for ($i = 0; $i -lt 120; $i++) {',
     '  try { $fs = [System.IO.File]::Open($dst, "Open", "ReadWrite", "None"); $fs.Close(); break }',
     '  catch { Start-Sleep -Milliseconds 500 }',
     '}',
     'Move-Item -Force -LiteralPath $src -Destination $dst',
-    'if (Test-Path $dst) { Start-Process -FilePath $dst }',
+    'if (Test-Path -LiteralPath $src) {',
+    '  Add-Type -AssemblyName PresentationFramework',
+    // 首次失败时询问是否提权重试（适用于 Program Files 等需要管理员权限的目录）
+    '  $retry = "No"',
+    '  if (-not $Elevated) {',
+    '    $retry = [System.Windows.MessageBox]::Show("自动替换失败，可能是文件被占用或权限不足。`n是否以管理员身份重试？", "更新失败", "YesNo", "Warning")',
+    '  }',
+    '  if ($retry -eq "Yes") {',
+    '    Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File",$PSCommandPath,"-Elevated")',
+    '    exit',
+    '  }',
+    '  [System.Windows.MessageBox]::Show("请手动关闭程序后，把同目录下的 .new 文件改名为原文件名。", "更新失败") | Out-Null',
+    '  exit',
+    '}',
+    'if (Test-Path -LiteralPath $dst) { Start-Process -FilePath $dst }',
+    'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force',
   ].join('\r\n');
   const ps1 = path.join(path.dirname(target), '_update.ps1');
   fs.writeFileSync(ps1, '\ufeff' + script, 'utf8');
+  // 经 cmd start 双层启动，让替换脚本彻底脱离主进程，
+  // 避免应用退出时把 PowerShell 子进程一起结束（这是此前替换从未执行的原因）
   const child = spawn(
-    'powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1],
+    'cmd.exe',
+    ['/c', 'start', '""', '/min', 'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1],
     { detached: true, stdio: 'ignore', windowsHide: true }
   );
   child.unref();
@@ -1888,27 +1994,64 @@ function applyPortableUpdate(tmp, target) {
 
 function setupPortableUpdate() {
   const target = portableExePath();
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  const resetProgress = () => {
+    if (win && !win.isDestroyed()) {
+      win.setProgressBar(-1);
+      win.setTitle(appTitle());
+    }
+  };
+  const ask = (opts) => (win && !win.isDestroyed()
+    ? dialog.showMessageBox(win, opts)
+    : dialog.showMessageBox(opts));
+
   checkPortableUpdate()
     .then(async (info) => {
-      if (!info.tag || !info.downloadUrl) return;
+      if (!info.tag || (!info.downloadUrl && !info.assetId)) return;
       if (!isNewer(info.tag, app.getVersion())) return;
 
-      const parent = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
-      const opts = {
+      const { response } = await ask({
         type: 'info',
         title: '发现新版本',
         message: `新版本 ${info.tag} 可用（当前 ${app.getVersion()}）`,
-        detail: '是否下载并更新？',
+        detail: '是否下载并更新？（约 80MB，下载期间任务栏会显示进度）',
         buttons: ['下载更新', '稍后'],
         defaultId: 0,
         cancelId: 1,
-      };
-      const box = parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
-      const { response } = await box;
+      });
       if (response !== 0) return;
 
-      const { tmp } = await downloadPortableUpdate(info.downloadUrl, target);
-      const opts2 = {
+      // 下载进度：任务栏进度条 + 窗口标题 + 渲染层提示
+      let lastPct = -1;
+      const onProgress = (done, total) => {
+        if (!win || win.isDestroyed()) return;
+        const pct = total ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+        if (pct === lastPct) return;
+        lastPct = pct;
+        win.setProgressBar(total ? done / total : -1);
+        win.setTitle(total
+          ? `下载更新 ${pct}%（${(done / 1048576).toFixed(1)}/${(total / 1048576).toFixed(1)} MB）`
+          : `下载更新 ${(done / 1048576).toFixed(1)} MB`);
+      };
+
+      let tmp;
+      try {
+        const r = await downloadPortableUpdate(info, target, onProgress);
+        tmp = r.tmp;
+      } catch (err) {
+        resetProgress();
+        await ask({
+          type: 'error',
+          title: '下载更新失败',
+          message: '下载更新失败',
+          detail: `${err.message || err}\n\n可稍后重试，或到 GitHub Releases 页面手动下载。`,
+          buttons: ['知道了'],
+        });
+        return;
+      }
+      resetProgress();
+
+      const { response: r2 } = await ask({
         type: 'info',
         title: '更新已下载',
         message: `新版本 ${info.tag} 已就绪`,
@@ -1916,17 +2059,21 @@ function setupPortableUpdate() {
         buttons: ['立即更新', '稍后'],
         defaultId: 0,
         cancelId: 1,
-      };
-      const box2 = parent ? dialog.showMessageBox(parent, opts2) : dialog.showMessageBox(opts2);
-      const { response: r2 } = await box2;
+      });
       if (r2 !== 0) {
         try { fs.unlinkSync(tmp); } catch (err) { /* 忽略 */ }
         return;
       }
       applyPortableUpdate(tmp, target);
+      // 留出时间让替换脚本真正启动，再退出主进程
+      await sleep(1500);
       app.quit();
     })
     .catch(() => {});
+}
+
+function appTitle() {
+  return `PDF标准文件查询下载 v${app.getVersion()}`;
 }
 
 function createWindow() {
@@ -1935,7 +2082,7 @@ function createWindow() {
     height: 880,
     minWidth: 1060,
     minHeight: 680,
-    title: 'PDF标准文件查询下载',
+    title: appTitle(),
     icon: path.join(__dirname, 'build', 'icon.png'),
     backgroundColor: '#f4f5f7',
     autoHideMenuBar: true,
@@ -1945,6 +2092,8 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+  // 页面 <title> 会覆盖窗口标题，这里锁定为「软件名 + 版本号」
+  win.on('page-title-updated', (evt) => evt.preventDefault());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.on('closed', () => {
     // 关闭主窗口时一并释放后台会话窗口，避免进程残留
@@ -1970,6 +2119,27 @@ function attachDownloadSaver(ses) {
   });
 }
 
+// 记录并提示版本：本次版本与上次不同即视为刚完成更新
+function announceVersion() {
+  const cur = app.getVersion();
+  const prev = lastVersion;
+  lastVersion = cur;
+  saveConfig();
+  if (!prev || prev === cur) return;
+  setTimeout(() => {
+    const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+    const opts = {
+      type: 'info',
+      title: '更新完成',
+      message: `已更新到 v${cur}`,
+      detail: `已从 v${prev} 升级完成，当前版本 v${cur}。`,
+      buttons: ['知道了'],
+    };
+    if (win && !win.isDestroyed()) dialog.showMessageBox(win, opts);
+    else dialog.showMessageBox(opts);
+  }, 800);
+}
+
 app.whenReady().then(() => {
   loadConfig();
   app.setAppUserModelId('com.pdf.standardquery');
@@ -1979,6 +2149,7 @@ app.whenReady().then(() => {
   attachDownloadSaver(getQbSession());
 
   createWindow();
+  announceVersion();
   setupAutoUpdate();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
