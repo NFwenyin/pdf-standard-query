@@ -676,23 +676,57 @@ ipcMain.handle('qb-account', async () => ({
   remember: qbRemember,
 }));
 
-ipcMain.handle('qb-status', async () => {
-  const ses = getQbSession();
-  const cookies = await ses.cookies.get({ name: 'JSESSIONID' }).catch(() => []);
-  if (!Array.isArray(cookies) || !cookies.length) return { loggedIn: false };
+let qbAuthState = 0; // 0 未知, 1 已登录, -1 未登录
+let qbAuthAt = 0;
 
-  // 用受保护的阅读页探活：未登录会返回跳转登录页的脚本
-  const probe = await ses
-    .fetch(`${QYBZ.site}/usercenter/user/pdfDetail/00000000000000000000000000000000`, {
-      headers: { 'User-Agent': UA },
-    })
-    .then((r) => r.text())
-    .catch(() => '');
-  return { loggedIn: !!probe && probe.indexOf('/user/regLogin') === -1 };
+// 用真实页面判断登录态：站点可能在 JS 层维护凭证，Node 侧 fetch 不可靠
+async function qbCheckLogin(url) {
+  if (qbAuthState === 1 && Date.now() - qbAuthAt < 10 * 60 * 1000) return true;
+  const win = new BrowserWindow({
+    width: 1000,
+    height: 760,
+    show: false,
+    webPreferences: {
+      session: getQbSession(),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  try {
+    await win.loadURL(url).catch(() => {});
+    await sleep(1800);
+    const finalUrl = String(win.webContents.getURL() || '');
+    const body = await win.webContents
+      .executeJavaScript('document.body ? document.body.innerText.slice(0, 120) : ""')
+      .catch(() => '');
+    const ok = finalUrl.indexOf('/user/regLogin') === -1 && String(body).indexOf('请登录') === -1;
+    qbAuthState = ok ? 1 : -1;
+    qbAuthAt = Date.now();
+    return ok;
+  } catch (err) {
+    return false;
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+  }
+}
+
+ipcMain.handle('qb-status', async () => {
+  if (qbAuthState === 1 && Date.now() - qbAuthAt < 10 * 60 * 1000) return { loggedIn: true };
+  // 用受保护页面在真实浏览器上下文里探活，结果会缓存
+  const ok = await qbCheckLogin(
+    `${QYBZ.site}/usercenter/user/pdfDetail/00000000000000000000000000000000`
+  );
+  return { loggedIn: ok };
 });
 
 ipcMain.handle('qb-login', async (e, payload) => {
   const { username, password, remember } = payload || {};
+  // 已确认登录时不再重复弹窗
+  if (qbAuthState === 1 && Date.now() - qbAuthAt < 10 * 60 * 1000) {
+    return { ok: true, loggedIn: true, already: true };
+  }
   const win = new BrowserWindow({
     width: 1120,
     height: 800,
@@ -755,6 +789,8 @@ ipcMain.handle('qb-login', async (e, payload) => {
     qbUser = String(username || '').trim();
     qbPassEnc = remember ? qbEncrypt(String(password || '')) : '';
     saveConfig();
+    qbAuthState = 1;
+    qbAuthAt = Date.now();
   }
   return { ok: true, loggedIn };
 });
@@ -781,9 +817,19 @@ ipcMain.handle('qb-register', async () => {
 
 // 已登录时直接从阅读页捞取 PDF 流并保存，不依赖页面里的下载按钮
 ipcMain.handle('qb-download-pdf', async (e, payload) => {
-  const { url, name } = payload || {};
+  const { url, name, detail_url: detailUrl } = payload || {};
   if (!url) throw new Error('缺少 PDF 地址');
   const ses = getQbSession();
+
+  const logFile = path.join(app.getPath('userData'), 'qb-download.log');
+  const qbLog = (...parts) => {
+    try {
+      fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${parts.join(' ')}\n`);
+    } catch (err) {
+      /* 日志失败不影响主流程 */
+    }
+  };
+  qbLog('START', url, name || '');
 
   const win = new BrowserWindow({
     width: 1100,
@@ -800,65 +846,246 @@ ipcMain.handle('qb-download-pdf', async (e, payload) => {
   win.on('page-title-updated', (evt) => evt.preventDefault());
 
   let pdfUrl = '';
+  let blobUrl = '';
+  let downloadPath = '';
   let keepOpen = false;
+  const seen = [];
+
+  // 页面直接把 PDF 当附件返回时会触发下载，这里记下落盘路径
+  const onDl = (evt, item) => {
+    item.once('done', (evt2, state) => {
+      if (state === 'completed') {
+        downloadPath = item.getSavePath();
+        qbLog('WILL_DOWNLOAD', downloadPath);
+      }
+    });
+  };
+  ses.on('will-download', onDl);
+
   const onHeaders = (details, cb) => {
     const h = details.responseHeaders || {};
     const ct = (h['Content-Type'] || h['content-type'] || [''])[0] || '';
     const cd = (h['Content-Disposition'] || h['content-disposition'] || [''])[0] || '';
-    if (!pdfUrl && (/application\/pdf/i.test(ct) || /\.pdf(\?|$)/i.test(details.url) || /\.pdf/i.test(cd))) {
+    if (details.url.indexOf('qybz.org.cn') !== -1 && seen.length < 200) {
+      seen.push(ct + ' ' + details.url);
+    }
+    const pdfLike =
+      /application\/pdf/i.test(ct) ||
+      /\.pdf(\?|$)/i.test(details.url) ||
+      /\.pdf/i.test(cd) ||
+      /fileView|fileview|standardId=/i.test(details.url) ||
+      (/application\/octet-stream/i.test(ct) && /usercenter|pdf/i.test(details.url));
+    if (!pdfUrl && pdfLike) {
       pdfUrl = details.url;
+      qbLog('CAPTURE', ct, details.url);
     }
     cb({});
   };
   ses.webRequest.onHeadersReceived({ urls: ['*://*/*'] }, onHeaders);
 
   try {
+    // 先访问详情页，复现官方“详情页 → 打开 PDF”的引用链
+    if (detailUrl) {
+      await win.loadURL(detailUrl).catch(() => {});
+      await sleep(900);
+    }
     await win.loadURL(url).catch(() => {});
+    await sleep(1200);
+    const cur = String(win.webContents.getURL() || '');
+    qbLog('LOADED', cur);
+    if (cur.indexOf('/user/regLogin') !== -1) {
+      if (!win.isDestroyed()) win.destroy();
+      return { ok: false, needLogin: true, message: '登录状态已失效，请重新登录' };
+    }
+
+    // 官方页面可能自带错误弹层（例如“未找到文件”），此时不能导出
+    const pageText = await win.webContents
+      .executeJavaScript('document.body ? document.body.innerText : ""')
+      .catch(() => '');
+    qbLog('PAGE', String(pageText).replace(/\s+/g, ' ').slice(0, 80));
+    if (/未找到文件|文件不存在|暂无全文|暂无内容|没有找到|文件已删除/.test(String(pageText))) {
+      qbLog('NO_FILE');
+      if (!win.isDestroyed()) win.destroy();
+      return { ok: false, message: '官方平台未找到该标准的 PDF 文件' };
+    }
+
+    // 阅读器常用 blob:/data: 方式喂给内置 PDF 插件，这类不走网络，需在页面内取
+    blobUrl = await win.webContents
+      .executeJavaScript(`(() => {
+        const els = Array.from(document.querySelectorAll('embed,iframe,object'));
+        for (const el of els) {
+          const s = el.getAttribute('src') || el.getAttribute('data') || '';
+          if (s.indexOf('blob:') === 0 || s.indexOf('data:application/pdf') === 0) return s;
+        }
+        return '';
+      })()`)
+      .catch(() => '');
+    qbLog('BLOB', blobUrl ? blobUrl.slice(0, 50) : 'none');
+
+    if (blobUrl) {
+      try {
+        const b64 = await win.webContents.executeJavaScript(`(async () => {
+          const r = await fetch(${JSON.stringify(blobUrl)});
+          const b = new Uint8Array(await r.arrayBuffer());
+          let s = '';
+          for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+          return btoa(s);
+        })()`);
+        const buf = Buffer.from(b64 || '', 'base64');
+        if (buf.slice(0, 4).toString() === '%PDF' && buf.length > 1024) {
+          const dir0 = getDownloadDir();
+          if (!fs.existsSync(dir0)) fs.mkdirSync(dir0, { recursive: true });
+          const s0 = safeFileName(String(name || '企业标准.pdf').replace(/\+/g, ' '));
+          const target = uniquePath(dir0, s0.toLowerCase().endsWith('.pdf') ? s0 : s0 + '.pdf');
+          fs.writeFileSync(target, buf);
+          qbAuthState = 1;
+          qbAuthAt = Date.now();
+          qbLog('DONE blob', target, buf.length);
+          if (!win.isDestroyed()) win.destroy();
+          return { ok: true, path: target, dir: dir0, bytes: buf.length, method: 'blob' };
+        }
+        qbLog('BLOB_NOT_PDF', buf.length);
+      } catch (err) {
+        qbLog('BLOB_ERR', String(err.message || err));
+      }
+    }
+
+    // 页面结构诊断：判断是否为 PDF.js 渲染
+    const meta = await win.webContents
+      .executeJavaScript(`(() => {
+        const a = window.PDFViewerApplication;
+        return {
+          pdfjs: !!a,
+          pages: (a && a.pagesCount) || 0,
+          canvas: document.querySelectorAll('canvas').length,
+          imgs: document.querySelectorAll('img').length,
+          text: (document.body ? document.body.innerText.slice(0, 60) : '')
+        };
+      })()`)
+      .catch(() => ({}));
+    qbLog('META', JSON.stringify(meta));
+
+    // PDF.js 场景：直接从内存取原始字节，质量等同原文件
+    if (meta && meta.pdfjs) {
+      try {
+        const b64 = await win.webContents.executeJavaScript(`(async () => {
+          const app = window.PDFViewerApplication;
+          if (!app || !app.pdfDocument) return '';
+          const d = await app.pdfDocument.getData();
+          let s = '';
+          for (let i = 0; i < d.length; i += 8192) s += String.fromCharCode.apply(null, d.subarray(i, i + 8192));
+          return btoa(s);
+        })()`);
+        const buf = Buffer.from(b64 || '', 'base64');
+        if (buf.slice(0, 4).toString() === '%PDF' && buf.length > 1024) {
+          const dirJ = getDownloadDir();
+          if (!fs.existsSync(dirJ)) fs.mkdirSync(dirJ, { recursive: true });
+          const sJ = safeFileName(String(name || '企业标准.pdf').replace(/\+/g, ' '));
+          const target = uniquePath(dirJ, sJ.toLowerCase().endsWith('.pdf') ? sJ : sJ + '.pdf');
+          fs.writeFileSync(target, buf);
+          qbAuthState = 1;
+          qbAuthAt = Date.now();
+          qbLog('DONE pdfjs', target, buf.length);
+          if (!win.isDestroyed()) win.destroy();
+          return { ok: true, path: target, dir: dirJ, bytes: buf.length, method: 'pdfjs' };
+        }
+        qbLog('PDFJS_NOT_PDF', buf.length);
+      } catch (err) {
+        qbLog('PDFJS_ERR', String(err.message || err));
+      }
+    }
+
     const start = Date.now();
-    while (!pdfUrl && Date.now() - start < 20000) {
+    while (!pdfUrl && !downloadPath && !blobUrl && Date.now() - start < 8000) {
       await sleep(400);
     }
 
     const dir = getDownloadDir();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+    // 情况零：页面已直接触发下载，文件已由统一下载逻辑保存
+    if (downloadPath && fs.existsSync(downloadPath)) {
+      const bytes = fs.statSync(downloadPath).size;
+      qbAuthState = 1;
+      qbAuthAt = Date.now();
+      qbLog('DONE download', downloadPath, bytes);
+      if (!win.isDestroyed()) win.destroy();
+      return { ok: true, path: downloadPath, dir, bytes, method: 'download' };
+    }
+
     const safe = safeFileName(String(name || '企业标准.pdf').replace(/\+/g, ' '));
     const fileName = safe.toLowerCase().endsWith('.pdf') ? safe : safe + '.pdf';
 
-    // 方式一：直接抓取 PDF 流
+    // 方式一：直接抓取 PDF 流（先 Node 侧，失败再借页面上下文）
     if (pdfUrl) {
+      let buf = null;
       try {
         const res = await ses.fetch(pdfUrl, { headers: { 'User-Agent': UA, Referer: url } });
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.slice(0, 4).toString() === '%PDF' && buf.length > 1024) {
-            const target = uniquePath(dir, fileName);
-            fs.writeFileSync(target, buf);
-            if (!win.isDestroyed()) win.destroy();
-            return { ok: true, path: target, dir, bytes: buf.length, method: 'capture' };
-          }
-        }
+        if (res.ok) buf = Buffer.from(await res.arrayBuffer());
+        qbLog('FETCH', res.status, buf ? buf.length : 0);
       } catch (err) {
-        /* 直连失败，继续走静默打印 */
+        qbLog('FETCH_ERR', String(err.message || err));
+        buf = null;
+      }
+      if (!buf || buf.slice(0, 4).toString() !== '%PDF') {
+        try {
+          const b64 = await win.webContents.executeJavaScript(`(async () => {
+            const r = await fetch(${JSON.stringify(pdfUrl)}, { credentials: 'include' });
+            if (!r.ok) return '';
+            const b = new Uint8Array(await r.arrayBuffer());
+            let s = '';
+            for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+            return btoa(s);
+          })()`);
+          if (b64) buf = Buffer.from(b64, 'base64');
+          qbLog('PAGE_FETCH', b64 ? b64.length : 0);
+        } catch (err) {
+          qbLog('PAGE_FETCH_ERR', String(err.message || err));
+        }
+      }
+      if (buf && buf.slice(0, 4).toString() === '%PDF' && buf.length > 1024) {
+        const target = uniquePath(dir, fileName);
+        fs.writeFileSync(target, buf);
+        qbAuthState = 1;
+        qbAuthAt = Date.now();
+        qbLog('DONE capture', target, buf.length);
+        if (!win.isDestroyed()) win.destroy();
+        return { ok: true, path: target, dir, bytes: buf.length, method: 'capture' };
       }
     }
 
     // 方式二：链接无效或无法直连时，静默打印导出 PDF
+    qbLog('SEEN', seen.slice(0, 60).join(' || '));
     try {
       await sleep(1500);
+      const lateText = await win.webContents
+        .executeJavaScript('document.body ? document.body.innerText : ""')
+        .catch(() => '');
+      if (/未找到文件|文件不存在|暂无全文|暂无内容|没有找到|文件已删除/.test(String(lateText))) {
+        qbLog('NO_FILE_LATE');
+        if (!win.isDestroyed()) win.destroy();
+        return { ok: false, message: '官方平台未找到该标准的 PDF 文件' };
+      }
       const printed = await win.webContents.printToPDF({
         printBackground: true,
         preferCSSPageSize: true,
+        scale: 1.5,
       });
+      qbLog('PRINT', printed ? printed.length : 0);
       if (printed && printed.length > 2048 && printed.slice(0, 4).toString() === '%PDF') {
         const target = uniquePath(dir, fileName.replace(/\.pdf$/i, '(打印导出).pdf'));
         fs.writeFileSync(target, printed);
+        qbAuthState = 1;
+        qbAuthAt = Date.now();
+        qbLog('DONE print', target, printed.length);
         if (!win.isDestroyed()) win.destroy();
         return { ok: true, path: target, dir, bytes: printed.length, method: 'print' };
       }
     } catch (err) {
-      /* 打印失败，退回手动 */
+      qbLog('PRINT_ERR', String(err.message || err));
     }
 
+    qbLog('MANUAL_FALLBACK');
     if (!win.isDestroyed()) {
       keepOpen = true;
       win.show();
@@ -866,6 +1093,7 @@ ipcMain.handle('qb-download-pdf', async (e, payload) => {
     }
     return { ok: false, message: '未能自动导出 PDF' };
   } finally {
+    ses.removeListener('will-download', onDl);
     ses.webRequest.onHeadersReceived(null);
     if (!keepOpen && !win.isDestroyed()) win.destroy();
   }
@@ -1484,17 +1712,9 @@ ipcMain.handle('detail-qb', async (e, id) => {
   const fields = parseQbDetail(html);
   const pdf = parseQbPdf(html);
 
-  // 阅读页未登录会返回跳转登录页的脚本，借此判断是否需要登录
+  // 用真实页面判断该条记录是否可直接下载（站点可能在 JS 层维护凭证）
   let needLogin = false;
-  if (pdf) {
-    const page = await getQbSession()
-      .fetch(pdf.url, {
-        headers: { 'User-Agent': UA, Referer: `${QYBZ.site}/user/detail/${encodeURIComponent(id)}` },
-      })
-      .then((r) => r.text())
-      .catch(() => '');
-    needLogin = !page || page.indexOf('/user/regLogin') !== -1;
-  }
+  if (pdf) needLogin = !(await qbCheckLogin(pdf.url));
 
   return {
     id,

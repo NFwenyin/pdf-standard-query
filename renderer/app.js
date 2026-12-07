@@ -581,24 +581,43 @@ async function openQbDetail(row) {
       qp.onclick = async () => {
         const old = qp.textContent;
         qp.disabled = true;
+        let stageTimer = null;
         try {
           let logged = !d.need_login;
+          if (!logged) {
+            // 先确认当前真实登录态，避免已登录还重复弹登录窗
+            const st = await window.api.qbStatus();
+            logged = !!(st && st.loggedIn);
+          }
           if (!logged) {
             qp.textContent = '请先登录…';
             logged = await doQbLogin();
           }
           if (!logged) return;
           qp.textContent = '正在下载…';
-          const r = await window.api.qbDownloadPdf({ url: d.pdf.url, name: d.pdf.name });
+          let stage = 0;
+          const stageTexts = ['正在解析…', '正在导出…'];
+          stageTimer = setInterval(() => {
+            qp.textContent = stageTexts[Math.min(stage++, stageTexts.length - 1)];
+          }, 3500);
+          const r = await window.api.qbDownloadPdf({
+            url: d.pdf.url,
+            name: d.pdf.name,
+            detail_url: `https://www.qybz.org.cn/user/detail/${row.id}`,
+          });
           if (r && r.ok) {
             setQbState(true);
             showToast(r.method === 'print' ? '链接无效，已通过打印导出 PDF' : '已保存到下载目录');
+          } else if (r && r.needLogin) {
+            setQbState(false);
+            showToast('登录状态已失效，请重新登录', 'error');
           } else {
             showToast((r && r.message) || '下载失败', 'error');
           }
         } catch (err) {
           showToast(errorText(err), 'error');
         } finally {
+          if (stageTimer) clearInterval(stageTimer);
           qp.disabled = false;
           qp.textContent = old;
         }
