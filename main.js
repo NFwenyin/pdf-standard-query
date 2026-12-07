@@ -490,7 +490,8 @@ async function printUrlToPdf(url, name, ses) {
   }
 }
 
-async function fetchPdf(kind, id) {  const p = PLATFORM[kind];
+async function fetchPdf(kind, id) {
+  const p = PLATFORM[kind];
   if (!p) throw new Error('不支持的类别');
   const url = `${p.site}/portal/download/${encodeURIComponent(id)}`;
   const headers = {
@@ -1402,7 +1403,6 @@ ipcMain.handle('gb-probe-text', async (e, payload) => {
     if (!win.isDestroyed()) win.destroy();
   }
 });
-
 
 /* ---------------- 批量下载 ---------------- */
 
