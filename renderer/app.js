@@ -365,6 +365,8 @@ function renderGbDetail(d) {
       const r = await window.api.gbOpen({ hcno: d.hcno, type });
       if (r && r.ok === false) {
         showToast(r.message || '该标准暂未提供全文', 'error');
+      } else if (r && r.method === 'print') {
+        showToast('链接无效，已通过打印导出 PDF');
       } else if (r && r.needCode) {
         showToast('请在弹出窗口中输入验证码完成下载');
       } else if (type === 'download') {
@@ -557,17 +559,50 @@ async function openQbDetail(row) {
       <div class="detail-name">${escapeHtml(fields['标准名称'] || row.cn_name || '')}</div>
       <div class="detail-en">企业标准 · ${escapeHtml(row.enterprise || fields['机构名称'] || '')}</div>
       <div class="detail-actions">
-        ${d.has_pdf ? `<button class="btn btn-solid" id="btnQbPdf">${d.need_login ? '登录后查看 PDF' : '查看 PDF'}</button>` : ''}
+        ${d.has_pdf && d.need_login ? '<button class="btn btn-solid" id="btnQbLoginInline">登录</button>' : ''}
+        ${d.has_pdf ? `<button class="btn ${d.need_login ? '' : 'btn-solid'}" id="btnQbPdf">下载 PDF</button>` : ''}
         <button class="btn" id="btnQbOfficial">官方页面</button>
       </div>
-      ${d.has_pdf && d.need_login ? '<div class="text-note">该 PDF 需登录企业标准平台；登录一次后可直接在线阅读，或下载到下载目录。</div>' : ''}
+      ${d.has_pdf && d.need_login ? '<div class="text-note">登录后可直接把该 PDF 下载到下载目录，登录状态会自动记住。</div>' : ''}
       <div class="detail-fields">${fieldRows || '<p class="drawer-tip">该平台未提供更多字段</p>'}</div>
     `;
     $('btnQbOfficial').onclick = () => window.api.openWindow({ url: d.official_url, title: row.standard_no });
 
+    const qLogin = $('btnQbLoginInline');
+    if (qLogin) {
+      qLogin.onclick = async () => {
+        const ok = await doQbLogin();
+        if (ok) openQbDetail(row);
+      };
+    }
+
     const qp = $('btnQbPdf');
     if (qp) {
-      qp.onclick = () => window.api.openWindow({ url: d.pdf.url, title: d.pdf.name || row.standard_no });
+      qp.onclick = async () => {
+        const old = qp.textContent;
+        qp.disabled = true;
+        try {
+          let logged = !d.need_login;
+          if (!logged) {
+            qp.textContent = '请先登录…';
+            logged = await doQbLogin();
+          }
+          if (!logged) return;
+          qp.textContent = '正在下载…';
+          const r = await window.api.qbDownloadPdf({ url: d.pdf.url, name: d.pdf.name });
+          if (r && r.ok) {
+            setQbState(true);
+            showToast(r.method === 'print' ? '链接无效，已通过打印导出 PDF' : '已保存到下载目录');
+          } else {
+            showToast((r && r.message) || '下载失败', 'error');
+          }
+        } catch (err) {
+          showToast(errorText(err), 'error');
+        } finally {
+          qp.disabled = false;
+          qp.textContent = old;
+        }
+      };
     }
   } catch (err) {
     body.innerHTML = '<p class="drawer-tip">详情加载失败，可点击条目打开官方页面查看</p>';
@@ -629,10 +664,18 @@ async function openPlatformDetail(cat, row) {
         dl.disabled = true;
         dl.textContent = '正在下载…';
         try {
-          const r = await window.api.downloadStandard({ kind: cat, id: row.id });
+          const r = await window.api.downloadStandard({
+            kind: cat,
+            id: row.id,
+            name: `${row.standard_no || ''} ${row.cn_name || ''}`.trim(),
+          });
           if (r && r.ok) {
-            const how = r.mode === 'range' ? `分片×${r.parts} 并行` : '单流';
-            showToast(`已保存到下载目录（${how}）`);
+            if (r.method === 'print') {
+              showToast('链接无效，已通过打印导出 PDF');
+            } else {
+              const how = r.mode === 'range' ? `分片×${r.parts} 并行` : '单流';
+              showToast(`已保存到下载目录（${how}）`);
+            }
           }
         } catch (err) {
           showToast(errorText(err), 'error');
@@ -842,17 +885,15 @@ async function doQbLogin() {
   const username = $('qbUser').value.trim();
   const password = $('qbPass').value;
   const remember = $('qbRemember').checked;
-  if (!username) {
-    showToast('请输入用户名', 'error');
-    return;
-  }
   const btn = $('qbLoginBtn');
   btn.disabled = true;
   btn.textContent = '登录中…';
   showToast('请在弹出窗口中完成验证码');
+  let ok = false;
   try {
     const r = await window.api.qbLogin({ username, password, remember });
-    if (r && r.loggedIn) {
+    ok = !!(r && r.loggedIn);
+    if (ok) {
       setQbState(true);
       showToast('登录成功，登录状态已保存');
     } else {
@@ -864,6 +905,7 @@ async function doQbLogin() {
     btn.disabled = false;
     btn.textContent = '登录';
   }
+  return ok;
 }
 
 function bindEvents() {

@@ -450,8 +450,43 @@ async function downloadByParts(url, headers, size, parts) {
   return { buffer: Buffer.concat(bufs), parts: tasks.length };
 }
 
-async function fetchPdf(kind, id) {
-  const p = PLATFORM[kind];
+// 通用兜底：链接失效或无法直连时，静默打印页面导出 PDF
+async function printUrlToPdf(url, name, ses) {
+  const win = new BrowserWindow({
+    width: 1100,
+    height: 820,
+    show: false,
+    webPreferences: {
+      session: ses || session.defaultSession,
+      plugins: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  win.on('page-title-updated', (evt) => evt.preventDefault());
+  try {
+    await win.loadURL(url).catch(() => {});
+    await sleep(2500);
+    const out = await win.webContents.printToPDF({ printBackground: true, preferCSSPageSize: true });
+    if (!out || out.length <= 2048 || out.slice(0, 4).toString() !== '%PDF') return null;
+
+    const dir = getDownloadDir();
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const safe = safeFileName(String(name || '标准全文').replace(/\+/g, ' ')) || '标准全文';
+    const base = safe.toLowerCase().endsWith('.pdf') ? safe.slice(0, -4) : safe;
+    const target = uniquePath(dir, `${base}(打印导出).pdf`);
+    fs.writeFileSync(target, out);
+    return { path: target, bytes: out.length, dir };
+  } catch (err) {
+    return null;
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+  }
+}
+
+async function fetchPdf(kind, id) {  const p = PLATFORM[kind];
   if (!p) throw new Error('不支持的类别');
   const url = `${p.site}/portal/download/${encodeURIComponent(id)}`;
   const headers = {
@@ -744,6 +779,98 @@ ipcMain.handle('qb-register', async () => {
   return { ok: true };
 });
 
+// 已登录时直接从阅读页捞取 PDF 流并保存，不依赖页面里的下载按钮
+ipcMain.handle('qb-download-pdf', async (e, payload) => {
+  const { url, name } = payload || {};
+  if (!url) throw new Error('缺少 PDF 地址');
+  const ses = getQbSession();
+
+  const win = new BrowserWindow({
+    width: 1100,
+    height: 820,
+    show: false,
+    webPreferences: {
+      session: ses,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  win.on('page-title-updated', (evt) => evt.preventDefault());
+
+  let pdfUrl = '';
+  let keepOpen = false;
+  const onHeaders = (details, cb) => {
+    const h = details.responseHeaders || {};
+    const ct = (h['Content-Type'] || h['content-type'] || [''])[0] || '';
+    const cd = (h['Content-Disposition'] || h['content-disposition'] || [''])[0] || '';
+    if (!pdfUrl && (/application\/pdf/i.test(ct) || /\.pdf(\?|$)/i.test(details.url) || /\.pdf/i.test(cd))) {
+      pdfUrl = details.url;
+    }
+    cb({});
+  };
+  ses.webRequest.onHeadersReceived({ urls: ['*://*/*'] }, onHeaders);
+
+  try {
+    await win.loadURL(url).catch(() => {});
+    const start = Date.now();
+    while (!pdfUrl && Date.now() - start < 20000) {
+      await sleep(400);
+    }
+
+    const dir = getDownloadDir();
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const safe = safeFileName(String(name || '企业标准.pdf').replace(/\+/g, ' '));
+    const fileName = safe.toLowerCase().endsWith('.pdf') ? safe : safe + '.pdf';
+
+    // 方式一：直接抓取 PDF 流
+    if (pdfUrl) {
+      try {
+        const res = await ses.fetch(pdfUrl, { headers: { 'User-Agent': UA, Referer: url } });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.slice(0, 4).toString() === '%PDF' && buf.length > 1024) {
+            const target = uniquePath(dir, fileName);
+            fs.writeFileSync(target, buf);
+            if (!win.isDestroyed()) win.destroy();
+            return { ok: true, path: target, dir, bytes: buf.length, method: 'capture' };
+          }
+        }
+      } catch (err) {
+        /* 直连失败，继续走静默打印 */
+      }
+    }
+
+    // 方式二：链接无效或无法直连时，静默打印导出 PDF
+    try {
+      await sleep(1500);
+      const printed = await win.webContents.printToPDF({
+        printBackground: true,
+        preferCSSPageSize: true,
+      });
+      if (printed && printed.length > 2048 && printed.slice(0, 4).toString() === '%PDF') {
+        const target = uniquePath(dir, fileName.replace(/\.pdf$/i, '(打印导出).pdf'));
+        fs.writeFileSync(target, printed);
+        if (!win.isDestroyed()) win.destroy();
+        return { ok: true, path: target, dir, bytes: printed.length, method: 'print' };
+      }
+    } catch (err) {
+      /* 打印失败，退回手动 */
+    }
+
+    if (!win.isDestroyed()) {
+      keepOpen = true;
+      win.show();
+      return { ok: false, needManual: true, message: '未能自动导出，已在窗口中打开，可手动下载' };
+    }
+    return { ok: false, message: '未能自动导出 PDF' };
+  } finally {
+    ses.webRequest.onHeadersReceived(null);
+    if (!keepOpen && !win.isDestroyed()) win.destroy();
+  }
+});
+
 function uniquePath(dir, name) {
   let p = path.join(dir, name);
   if (!fs.existsSync(p)) return p;
@@ -823,6 +950,30 @@ ipcMain.handle('gb-open', async (e, payload) => {
     });
 
     if (!started) {
+      // 下载页若是空壳（链接失效），先尝试静默打印在线阅读页
+      const shell = await win.webContents
+        .executeJavaScript(`((document.body && document.body.innerText.trim().length) || 0) < 200`)
+        .catch(() => false);
+      if (shell) {
+        try {
+          await win.webContents.executeJavaScript(
+            `location.href = '/bzgk/std/showGb?type=online&hcno=${encodeURIComponent(hcno)}&request_locale=zh'; true;`
+          );
+          await sleep(4500);
+          const printed = await win.webContents.printToPDF({ printBackground: true });
+          if (printed && printed.length > 2048 && printed.slice(0, 4).toString() === '%PDF') {
+            const dir = getDownloadDir();
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const target = uniquePath(dir, `${safeFileName(hcno)}(打印导出).pdf`);
+            fs.writeFileSync(target, printed);
+            if (!win.isDestroyed()) win.destroy();
+            return { ok: true, method: 'print', path: target };
+          }
+        } catch (err) {
+          /* 打印失败则继续验证码流程 */
+        }
+      }
+
       // 需要验证码：确保验证码弹窗可见后显示窗口
       await win.webContents
         .executeJavaScript(
@@ -861,10 +1012,25 @@ ipcMain.handle('gb-open', async (e, payload) => {
 
 // 下载：直接保存到已设置的下载目录
 ipcMain.handle('download-standard', async (e, params) => {
-  const { kind, id } = params || {};
-  const pdf = await fetchPdf(kind, id);
+  const { kind, id, name: hintName } = params || {};
   const dir = getDownloadDir();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  let pdf = null;
+  try {
+    pdf = await fetchPdf(kind, id);
+  } catch (err) {
+    // 全文链接失效时，退回静默打印在线阅读页
+    const p = PLATFORM[kind];
+    if (p) {
+      const printed = await printUrlToPdf(
+        `${p.site}/portal/online/${encodeURIComponent(id)}`,
+        String(hintName || '').trim() || String(id)
+      );
+      if (printed) return { ok: true, path: printed.path, dir, bytes: printed.bytes, method: 'print' };
+    }
+    throw err;
+  }
 
   const name = safeFileName(pdf.fileName) || `${id}.pdf`;
   let filePath = path.join(dir, name);

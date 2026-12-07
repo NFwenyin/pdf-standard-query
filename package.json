@@ -1,6 +1,6 @@
 {
   "name": "pdf-standard-query",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "PDF 标准文件查询下载工具",
   "main": "main.js",
   "scripts": {

@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
   qbStatus: () => ipcRenderer.invoke('qb-status'),
   qbLogin: (params) => ipcRenderer.invoke('qb-login', params),
   qbRegister: () => ipcRenderer.invoke('qb-register'),
+  qbDownloadPdf: (params) => ipcRenderer.invoke('qb-download-pdf', params),
   onFileSaved: (cb) => {
     const handler = (event, p) => cb(p);
     ipcRenderer.on('file-saved', handler);
