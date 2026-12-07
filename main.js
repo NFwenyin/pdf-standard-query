@@ -1,7 +1,11 @@
 const { app, BrowserWindow, ipcMain, shell, dialog, session, safeStorage } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+
+const GITHUB_OWNER = 'NFwenyin';
+const GITHUB_REPO = 'pdf-standard-query';
 
 const BASE = 'https://openstd.samr.gov.cn';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -1757,12 +1761,15 @@ ipcMain.handle('open-external', async (e, url) => {
   return false;
 });
 
-/* ---------------- 自动更新（仅安装版） ---------------- */
+/* ---------------- 自动更新 ---------------- */
 
 function setupAutoUpdate() {
   if (!app.isPackaged) return;
-  // 便携版没有安装目录，无法自更新
-  if (process.env.PORTABLE_EXECUTABLE_DIR) return;
+  // 单文件便携版：走自实现的替换式更新
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    setupPortableUpdate();
+    return;
+  }
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
@@ -1794,6 +1801,132 @@ function setupAutoUpdate() {
 
   autoUpdater.on('error', () => {});
   autoUpdater.checkForUpdates().catch(() => {});
+}
+
+/* ---- 单文件便携版自更新（下载新 EXE + 替换 + 重启） ---- */
+
+function parseVer(s) {
+  return String(s || '')
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+}
+
+function isNewer(remote, local) {
+  const a = parseVer(remote);
+  const b = parseVer(local);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const d = (a[i] || 0) - (b[i] || 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
+
+// 便携版实际运行在临时目录，PORTABLE_EXECUTABLE_FILE 才是用户双击的原始 EXE
+function portableExePath() {
+  if (process.env.PORTABLE_EXECUTABLE_FILE) return process.env.PORTABLE_EXECUTABLE_FILE;
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    const dir = process.env.PORTABLE_EXECUTABLE_DIR;
+    const name = process.env.PORTABLE_EXECUTABLE_APP_FILENAME || 'PDF标准文件查询下载.exe';
+    return path.join(dir, name);
+  }
+  return process.execPath;
+}
+
+async function checkPortableUpdate() {
+  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error('检查更新失败 HTTP ' + res.status);
+  const data = await res.json();
+  const tag = data.tag_name || '';
+  const asset = (data.assets || []).find(
+    (a) => /Portable.*\.exe$/i.test(a.name || '') && !/Setup/i.test(a.name)
+  );
+  return {
+    tag,
+    notes: data.body || '',
+    downloadUrl: asset ? asset.browser_download_url || '' : '',
+  };
+}
+
+async function downloadPortableUpdate(downloadUrl, target) {
+  const res = await fetch(downloadUrl, { headers: { 'User-Agent': UA } });
+  if (!res.ok) throw new Error('下载更新失败 HTTP ' + res.status);
+  const total = Number(res.headers.get('content-length') || 0);
+  const tmp = target + '.new';
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(tmp, buf);
+  return { tmp, bytes: buf.length, total };
+}
+
+function applyPortableUpdate(tmp, target) {
+  // 用 PowerShell 等待主进程退出后替换并重启（UTF-8 BOM，中文路径无碍）
+  const script = [
+    '$ErrorActionPreference = "SilentlyContinue"',
+    '$src = ' + JSON.stringify(tmp),
+    '$dst = ' + JSON.stringify(target),
+    'Start-Sleep -Milliseconds 900',
+    'for ($i = 0; $i -lt 60; $i++) {',
+    '  try { $fs = [System.IO.File]::Open($dst, "Open", "ReadWrite", "None"); $fs.Close(); break }',
+    '  catch { Start-Sleep -Milliseconds 500 }',
+    '}',
+    'Move-Item -Force -LiteralPath $src -Destination $dst',
+    'if (Test-Path $dst) { Start-Process -FilePath $dst }',
+  ].join('\r\n');
+  const ps1 = path.join(path.dirname(target), '_update.ps1');
+  fs.writeFileSync(ps1, '\ufeff' + script, 'utf8');
+  const child = spawn(
+    'powershell',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1],
+    { detached: true, stdio: 'ignore', windowsHide: true }
+  );
+  child.unref();
+}
+
+function setupPortableUpdate() {
+  const target = portableExePath();
+  checkPortableUpdate()
+    .then(async (info) => {
+      if (!info.tag || !info.downloadUrl) return;
+      if (!isNewer(info.tag, app.getVersion())) return;
+
+      const parent = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+      const opts = {
+        type: 'info',
+        title: '发现新版本',
+        message: `新版本 ${info.tag} 可用（当前 ${app.getVersion()}）`,
+        detail: '是否下载并更新？',
+        buttons: ['下载更新', '稍后'],
+        defaultId: 0,
+        cancelId: 1,
+      };
+      const box = parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
+      const { response } = await box;
+      if (response !== 0) return;
+
+      const { tmp } = await downloadPortableUpdate(info.downloadUrl, target);
+      const opts2 = {
+        type: 'info',
+        title: '更新已下载',
+        message: `新版本 ${info.tag} 已就绪`,
+        detail: '点击「立即更新」将重启并完成替换。',
+        buttons: ['立即更新', '稍后'],
+        defaultId: 0,
+        cancelId: 1,
+      };
+      const box2 = parent ? dialog.showMessageBox(parent, opts2) : dialog.showMessageBox(opts2);
+      const { response: r2 } = await box2;
+      if (r2 !== 0) {
+        try { fs.unlinkSync(tmp); } catch (err) { /* 忽略 */ }
+        return;
+      }
+      applyPortableUpdate(tmp, target);
+      app.quit();
+    })
+    .catch(() => {});
 }
 
 function createWindow() {
