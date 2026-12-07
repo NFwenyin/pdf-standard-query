@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('api', {
   gbOpen: (params) => ipcRenderer.invoke('gb-open', params),
   gbProbeText: (params) => ipcRenderer.invoke('gb-probe-text', params),
   probeSearch: (params) => ipcRenderer.invoke('probe-search', params),
+  qbAccount: () => ipcRenderer.invoke('qb-account'),
+  qbStatus: () => ipcRenderer.invoke('qb-status'),
+  qbLogin: (params) => ipcRenderer.invoke('qb-login', params),
+  qbRegister: () => ipcRenderer.invoke('qb-register'),
   onFileSaved: (cb) => {
     const handler = (event, p) => cb(p);
     ipcRenderer.on('file-saved', handler);

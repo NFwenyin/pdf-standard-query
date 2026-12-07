@@ -557,11 +557,18 @@ async function openQbDetail(row) {
       <div class="detail-name">${escapeHtml(fields['标准名称'] || row.cn_name || '')}</div>
       <div class="detail-en">企业标准 · ${escapeHtml(row.enterprise || fields['机构名称'] || '')}</div>
       <div class="detail-actions">
-        <button class="btn btn-solid" id="btnQbOfficial">官方页面</button>
+        ${d.has_pdf ? `<button class="btn btn-solid" id="btnQbPdf">${d.need_login ? '登录后查看 PDF' : '查看 PDF'}</button>` : ''}
+        <button class="btn" id="btnQbOfficial">官方页面</button>
       </div>
+      ${d.has_pdf && d.need_login ? '<div class="text-note">该 PDF 需登录企业标准平台；登录一次后可直接在线阅读，或下载到下载目录。</div>' : ''}
       <div class="detail-fields">${fieldRows || '<p class="drawer-tip">该平台未提供更多字段</p>'}</div>
     `;
     $('btnQbOfficial').onclick = () => window.api.openWindow({ url: d.official_url, title: row.standard_no });
+
+    const qp = $('btnQbPdf');
+    if (qp) {
+      qp.onclick = () => window.api.openWindow({ url: d.pdf.url, title: d.pdf.name || row.standard_no });
+    }
   } catch (err) {
     body.innerHTML = '<p class="drawer-tip">详情加载失败，可点击条目打开官方页面查看</p>';
   }
@@ -809,7 +816,60 @@ function doSearch() {
   openPlatformQuery();
 }
 
+function setQbState(on) {
+  const el = $('qbState');
+  if (!el) return;
+  el.textContent = on ? '已登录' : '未登录';
+  el.classList.toggle('on', on);
+}
+
+async function initQbAccount() {
+  try {
+    const acc = await window.api.qbAccount();
+    if (acc) {
+      $('qbUser').value = acc.username || '';
+      $('qbPass').value = acc.password || '';
+      $('qbRemember').checked = !!acc.remember;
+    }
+    const st = await window.api.qbStatus();
+    setQbState(!!(st && st.loggedIn));
+  } catch (err) {
+    /* 未登录不影响主功能 */
+  }
+}
+
+async function doQbLogin() {
+  const username = $('qbUser').value.trim();
+  const password = $('qbPass').value;
+  const remember = $('qbRemember').checked;
+  if (!username) {
+    showToast('请输入用户名', 'error');
+    return;
+  }
+  const btn = $('qbLoginBtn');
+  btn.disabled = true;
+  btn.textContent = '登录中…';
+  showToast('请在弹出窗口中完成验证码');
+  try {
+    const r = await window.api.qbLogin({ username, password, remember });
+    if (r && r.loggedIn) {
+      setQbState(true);
+      showToast('登录成功，登录状态已保存');
+    } else {
+      showToast('未完成登录');
+    }
+  } catch (err) {
+    showToast(errorText(err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '登录';
+  }
+}
+
 function bindEvents() {
+  $('qbLoginBtn').addEventListener('click', doQbLogin);
+  $('qbRegBtn').addEventListener('click', () => window.api.qbRegister());
+
   $('searchBtn').addEventListener('click', () => {
     const s = state[state.cat];
     state.keyword = $('searchInput').value.trim();
@@ -998,4 +1058,5 @@ window.api.onUpdateStatus((d) => {
 
 bindEvents();
 loadDownloadDir();
+initQbAccount();
 switchCat('gb');

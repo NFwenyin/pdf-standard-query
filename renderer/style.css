@@ -96,6 +96,30 @@ html, body {
   word-break: break-all;
 }
 .dl-actions { margin-top: 8px; display: flex; gap: 6px; }
+.login-card { margin-top: 10px; }
+.login-state { margin-left: auto; font-size: 10.5px; color: var(--text-3); }
+.login-state.on { color: #1a7f37; }
+.login-input {
+  width: 100%;
+  margin-top: 7px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.login-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.login-remember {
+  display: flex; align-items: center; gap: 5px;
+  margin-top: 7px; font-size: 11px; color: var(--text-3); cursor: pointer;
+}
+.login-actions { margin-top: 8px; display: flex; gap: 6px; }
+.login-actions .tool-btn { flex: 1; height: 28px; padding: 0; font-size: 12px; }
+.tool-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tool-btn.primary:hover { background: var(--accent); border-color: var(--accent); color: #fff; filter: brightness(1.05); }
 .sidebar-source {
   margin-top: 12px;
   padding: 0 2px;

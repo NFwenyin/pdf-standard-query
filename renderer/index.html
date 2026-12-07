@@ -35,6 +35,26 @@
             <button class="link-btn" id="pathOpen">打开</button>
           </div>
         </div>
+        <div class="dl-card login-card">
+          <div class="dl-head">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+              <circle cx="12" cy="7" r="4"></circle>
+            </svg>
+            <span>企业标准账号</span>
+            <span class="login-state" id="qbState">未登录</span>
+          </div>
+          <input class="login-input" id="qbUser" type="text" placeholder="用户名" autocomplete="username" />
+          <input class="login-input" id="qbPass" type="password" placeholder="密码" autocomplete="current-password" />
+          <label class="login-remember">
+            <input type="checkbox" id="qbRemember" />
+            <span>记住账号密码</span>
+          </label>
+          <div class="login-actions">
+            <button class="tool-btn primary" id="qbLoginBtn">登录</button>
+            <button class="tool-btn" id="qbRegBtn">注册</button>
+          </div>
+        </div>
         <div class="sidebar-source">数据来源 · 全国标准信息公共服务平台</div>
       </div>
     </aside>

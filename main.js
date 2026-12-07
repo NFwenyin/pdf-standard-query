@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, session } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, session, safeStorage } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
@@ -246,6 +246,17 @@ function parseQbDetail(html) {
   const declare = html.match(/<p class="card-text"[^>]*>([\s\S]*?)<\/p>/);
   if (declare) fields['自我声明内容'] = strip(declare[1]);
   return fields;
+}
+
+// 详情页「查看文本」里的 PDF 入口：javascript:toPdfDetail('fileId')
+function parseQbPdf(html) {
+  const m = html.match(/toPdfDetail\('([^']+)'\)[^>]*>([\s\S]*?)<\/a>/);
+  if (!m) return null;
+  return {
+    file_id: m[1],
+    name: strip(m[2]) || '企业标准.pdf',
+    url: `${QYBZ.site}/usercenter/user/pdfDetail/${m[1]}`,
+  };
 }
 
 async function searchListPlatform(kind, { keyword, page, pageSize, status }) {
@@ -519,6 +530,9 @@ ipcMain.handle('preview-standard', async (e, params) => {
 /* ---------------- 下载目录配置 ---------------- */
 
 let downloadDir = '';
+let qbUser = '';
+let qbRemember = false;
+let qbPassEnc = '';
 
 function configPath() {
   return path.join(app.getPath('userData'), 'config.json');
@@ -528,6 +542,9 @@ function loadConfig() {
   try {
     const cfg = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
     if (cfg && typeof cfg.downloadDir === 'string' && cfg.downloadDir) downloadDir = cfg.downloadDir;
+    if (cfg && typeof cfg.qbUser === 'string') qbUser = cfg.qbUser;
+    if (cfg && typeof cfg.qbPassEnc === 'string') qbPassEnc = cfg.qbPassEnc;
+    if (cfg && typeof cfg.qbRemember === 'boolean') qbRemember = cfg.qbRemember;
   } catch (err) {
     /* 首次运行没有配置文件 */
   }
@@ -535,7 +552,7 @@ function loadConfig() {
 
 function saveConfig() {
   try {
-    fs.writeFileSync(configPath(), JSON.stringify({ downloadDir }, null, 2), 'utf8');
+    fs.writeFileSync(configPath(), JSON.stringify({ downloadDir, qbUser, qbRemember, qbPassEnc }, null, 2), 'utf8');
   } catch (err) {
     /* 配置写入失败不影响下载 */
   }
@@ -566,6 +583,165 @@ ipcMain.handle('open-download-dir', async () => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   shell.openPath(dir);
   return true;
+});
+
+/* ---------------- 企业标准登录（持久会话） ---------------- */
+
+const QYBZ_PARTITION = 'persist:qybz';
+let qbSes = null;
+
+function getQbSession() {
+  if (!qbSes) qbSes = session.fromPartition(QYBZ_PARTITION);
+  return qbSes;
+}
+
+function qbEncrypt(text) {
+  if (!text) return '';
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return '';
+    return safeStorage.encryptString(text).toString('base64');
+  } catch (err) {
+    return '';
+  }
+}
+
+function qbDecrypt(enc) {
+  if (!enc) return '';
+  try {
+    return safeStorage.decryptString(Buffer.from(enc, 'base64'));
+  } catch (err) {
+    return '';
+  }
+}
+
+// 把会话 Cookie 补上过期时间，重启应用后仍保持登录
+async function persistQbCookies() {
+  const ses = getQbSession();
+  const cookies = await ses.cookies.get({ domain: 'qybz.org.cn' }).catch(() => []);
+  const exp = Math.floor(Date.now() / 1000) + 180 * 86400;
+  for (const c of cookies) {
+    const host = String(c.domain || '').replace(/^\./, '');
+    const url = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`;
+    const base = { url, name: c.name, value: c.value, expirationDate: exp };
+    try {
+      await ses.cookies.set({ ...base, httpOnly: c.httpOnly, secure: c.secure });
+    } catch (err) {
+      try {
+        await ses.cookies.set(base);
+      } catch (e) {
+        /* 单个 Cookie 失败不影响其他 */
+      }
+    }
+  }
+}
+
+ipcMain.handle('qb-account', async () => ({
+  username: qbUser,
+  password: qbDecrypt(qbPassEnc),
+  remember: qbRemember,
+}));
+
+ipcMain.handle('qb-status', async () => {
+  const ses = getQbSession();
+  const cookies = await ses.cookies.get({ name: 'JSESSIONID' }).catch(() => []);
+  if (!Array.isArray(cookies) || !cookies.length) return { loggedIn: false };
+
+  // 用受保护的阅读页探活：未登录会返回跳转登录页的脚本
+  const probe = await ses
+    .fetch(`${QYBZ.site}/usercenter/user/pdfDetail/00000000000000000000000000000000`, {
+      headers: { 'User-Agent': UA },
+    })
+    .then((r) => r.text())
+    .catch(() => '');
+  return { loggedIn: !!probe && probe.indexOf('/user/regLogin') === -1 };
+});
+
+ipcMain.handle('qb-login', async (e, payload) => {
+  const { username, password, remember } = payload || {};
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 800,
+    show: true,
+    title: '登录企业标准平台',
+    autoHideMenuBar: true,
+    backgroundColor: '#ffffff',
+    webPreferences: {
+      session: getQbSession(),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  win.on('page-title-updated', (evt) => evt.preventDefault());
+
+  await win.loadURL(`${QYBZ.site}/user/regLogin`).catch(() => {});
+
+  // 自动填入账号密码；滑动验证码仍需在窗口内完成
+  if (username || password) {
+    const js = `(function(){
+      var u = document.getElementById('user_name');
+      var p = document.getElementById('user_pswd');
+      if (u && ${JSON.stringify(username || '')}) {
+        u.value = ${JSON.stringify(username || '')};
+        u.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (p && ${JSON.stringify(password || '')}) {
+        p.value = ${JSON.stringify(password || '')};
+        p.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    })()`;
+    await win.webContents.executeJavaScript(js).catch(() => {});
+  }
+
+  // 登录成功后官方会离开登录页，据此判定
+  const loggedIn = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
+    };
+    const check = () => {
+      if (win.isDestroyed()) return finish(false);
+      const u = String(win.webContents.getURL() || '');
+      if (u && u.indexOf('/user/regLogin') === -1 && u.indexOf('/user/reg') === -1) finish(true);
+    };
+    win.webContents.on('did-navigate', check);
+    win.webContents.on('did-navigate-in-page', check);
+    win.on('closed', () => finish(false));
+    setTimeout(() => finish(false), 5 * 60 * 1000);
+  });
+
+  if (loggedIn) {
+    await persistQbCookies();
+    qbRemember = !!remember;
+    qbUser = String(username || '').trim();
+    qbPassEnc = remember ? qbEncrypt(String(password || '')) : '';
+    saveConfig();
+  }
+  return { ok: true, loggedIn };
+});
+
+ipcMain.handle('qb-register', async () => {
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 800,
+    show: true,
+    title: '注册企业标准平台账号',
+    autoHideMenuBar: true,
+    backgroundColor: '#ffffff',
+    webPreferences: {
+      session: getQbSession(),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  win.on('page-title-updated', (evt) => evt.preventDefault());
+  await win.loadURL(`${QYBZ.site}/user/reg`).catch(() => {});
+  return { ok: true };
 });
 
 function uniquePath(dir, name) {
@@ -1140,11 +1316,28 @@ ipcMain.handle('search-qb', async (e, params) => {
 ipcMain.handle('detail-qb', async (e, id) => {
   const html = await fetchHtml(`${QYBZ.site}/user/detail/${encodeURIComponent(id)}`, `${QYBZ.site}/`);
   const fields = parseQbDetail(html);
+  const pdf = parseQbPdf(html);
+
+  // 阅读页未登录会返回跳转登录页的脚本，借此判断是否需要登录
+  let needLogin = false;
+  if (pdf) {
+    const page = await getQbSession()
+      .fetch(pdf.url, {
+        headers: { 'User-Agent': UA, Referer: `${QYBZ.site}/user/detail/${encodeURIComponent(id)}` },
+      })
+      .then((r) => r.text())
+      .catch(() => '');
+    needLogin = !page || page.indexOf('/user/regLogin') !== -1;
+  }
+
   return {
     id,
     fields,
     cn_name: fields['标准名称'] || '',
     official_url: `${QYBZ.site}/user/detail/${encodeURIComponent(id)}`,
+    pdf,
+    has_pdf: !!pdf,
+    need_login: needLogin,
   };
 });
 
@@ -1158,7 +1351,13 @@ ipcMain.handle('open-window', async (e, payload) => {
     title: (payload && payload.title) || '标准查询',
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
-    webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      // 企业标准使用持久分区，窗口内登录后其他企业标准窗口共享登录态
+      ...(url.indexOf('qybz.org.cn') !== -1 ? { session: getQbSession() } : {}),
+    },
   });
   win.loadURL(url);
   return true;
@@ -1234,12 +1433,9 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  loadConfig();
-  app.setAppUserModelId('com.pdf.standardquery');
-
-  // 应用内窗口触发的下载统一保存到设置的下载目录
-  session.defaultSession.on('will-download', (event, item) => {
+// 任意会话的下载都保存到设置的下载目录
+function attachDownloadSaver(ses) {
+  ses.on('will-download', (event, item) => {
     const dir = getDownloadDir();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const name = safeFileName(String(item.getFilename() || '').replace(/\+/g, ' ')) || '标准文件.pdf';
@@ -1253,6 +1449,15 @@ app.whenReady().then(() => {
       }
     });
   });
+}
+
+app.whenReady().then(() => {
+  loadConfig();
+  app.setAppUserModelId('com.pdf.standardquery');
+
+  // 应用内窗口触发的下载统一保存到设置的下载目录
+  attachDownloadSaver(session.defaultSession);
+  attachDownloadSaver(getQbSession());
 
   createWindow();
   setupAutoUpdate();
