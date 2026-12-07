@@ -222,6 +222,66 @@ function hideFailures() {
   $('failPanel').classList.add('hidden');
 }
 
+function showReport(title, lines) {
+  $('failTitle').textContent = title;
+  $('failList').innerHTML = lines
+    .map((t) => `<div class="fail-item"><span>${escapeHtml(t)}</span></div>`)
+    .join('');
+  $('failPanel').classList.remove('hidden');
+}
+
+// 分片探测：对比不同 pageSize 的返回量，判断单页上限与分页是否有遗漏
+async function runProbe() {
+  const cat = state.cat;
+  if (cat !== 'gb' && cat !== 'hb' && cat !== 'db' && cat !== 'tb') {
+    showToast('该分类暂不支持分片探测', 'error');
+    return;
+  }
+  const btn = $('probeBtn');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '探测中…';
+  try {
+    const cur = state[cat] || {};
+    const r = await window.api.probeSearch({
+      kind: cat,
+      keyword: state.keyword || '',
+      status: cur.status || '',
+    });
+    const label = (CAT_META[cat] && CAT_META[cat].label) || cat;
+    const lines = [`类别：${label}｜耗时 ${((r.elapsed || 0) / 1000).toFixed(1)} 秒`];
+    (r.cases || []).forEach((c) => {
+      if (c.error) {
+        lines.push(`pageSize=${c.pageSize}：失败（${c.error}）`);
+      } else {
+        lines.push(
+          `pageSize=${c.pageSize}：返回 ${c.returned} 条｜总数 ${c.total == null ? '未知' : c.total}` +
+            `｜总页 ${c.pages == null ? '—' : c.pages}｜${c.ms}ms`
+        );
+      }
+    });
+    if (typeof r.overlap === 'number') {
+      lines.push(r.overlap < 0 ? '分页重叠：检测失败' : `第 1 页与第 2 页重复条目：${r.overlap} 条`);
+    }
+    const okCases = (r.cases || []).filter((c) => !c.error && c.returned > 0);
+    if (okCases.length) {
+      const big = okCases.filter((c) => c.pageSize >= 100);
+      const capped = big.length > 0 && big.every((c) => c.returned < c.pageSize);
+      lines.push(
+        capped
+          ? '结论：服务端对大 pageSize 有静默上限，需按实际返回量翻页'
+          : `结论：单页最多可取 ${Math.max(...okCases.map((c) => c.pageSize))} 条`
+      );
+    }
+    showReport('分片探测结果', lines);
+  } catch (err) {
+    showToast(errorText(err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
 /* ---------------- 国家标准 ---------------- */
 
 async function searchGb() {
@@ -292,6 +352,7 @@ function renderGbDetail(d) {
     <div class="detail-actions">
       ${d.hasPreview ? '<button class="btn btn-solid" id="btnPreview">在线阅读</button>' : ''}
       ${d.hasDownload ? '<button class="btn" id="btnDownload">下载标准</button>' : ''}
+      ${d.hasPreview ? '<button class="btn" id="btnGbImage">全文分片</button>' : ''}
       <button class="btn" id="btnOfficial">官方页面</button>
     </div>
     <div class="detail-fields">${fieldRows}</div>
@@ -321,6 +382,30 @@ function renderGbDetail(d) {
   if (b1) b1.onclick = () => runGb('online', b1, '在线阅读');
   if (b2) b2.onclick = () => runGb('download', b2, '下载标准');
   if (b3) b3.onclick = () => window.api.openExternal(officialUrl);
+
+  const bImg = $('btnGbImage');
+  if (bImg) {
+    bImg.onclick = async () => {
+      bImg.disabled = true;
+      bImg.textContent = '探测中…';
+      try {
+        const r = await window.api.gbProbeText({ hcno: d.hcno, standard_no: d.standard_no, save: true });
+        const lines = [
+          `分片尺寸：${r.width} × ${r.height} 像素`,
+          `阅读页数：${r.pages} 页｜推测网格：${r.cols} 列 × ${r.rows} 行`,
+          `分片大小：${(r.bytes / 1048576).toFixed(2)} MB（${r.type}）`,
+          '结论：官方图片做了打散/旋转处理，无法还原为可读 PDF',
+          r.saved ? `原始分片已保存：${r.saved}` : '未保存分片文件',
+        ];
+        showReport('国标全文分片探测', lines);
+      } catch (err) {
+        showToast(errorText(err), 'error');
+      } finally {
+        bImg.disabled = false;
+        bImg.textContent = '全文分片';
+      }
+    };
+  }
 }
 
 /* ---------------- 行业 / 地方标准 ---------------- */
@@ -538,7 +623,10 @@ async function openPlatformDetail(cat, row) {
         dl.textContent = '正在下载…';
         try {
           const r = await window.api.downloadStandard({ kind: cat, id: row.id });
-          if (r && r.ok) showToast('已保存到下载目录');
+          if (r && r.ok) {
+            const how = r.mode === 'range' ? `分片×${r.parts} 并行` : '单流';
+            showToast(`已保存到下载目录（${how}）`);
+          }
         } catch (err) {
           showToast(errorText(err), 'error');
         } finally {
@@ -735,6 +823,7 @@ function bindEvents() {
   $('searchInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') $('searchBtn').click();
   });
+  $('probeBtn').addEventListener('click', runProbe);
   $('searchInput').addEventListener('input', () => {
     $('clearBtn').style.display = $('searchInput').value ? 'block' : 'none';
   });

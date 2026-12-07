@@ -327,26 +327,166 @@ function fileNameFromCd(cd, fallback) {
   return name || fallback;
 }
 
+/* ---------------- 分片探测与并行下载 ---------------- */
+// 小于该大小不分片：请求开销大于收益
+const RANGE_MIN_BYTES = 2 * 1024 * 1024;
+const RANGE_PARTS = 4;
+const RANGE_MAX_PARTS = 8;
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// 多策略探测服务器是否支持分段下载
+async function probeRange(url, headers) {
+  const info = {
+    supported: false,
+    size: 0,
+    acceptRanges: '',
+    chunked: false,
+    disposition: '',
+    strategies: [],
+  };
+  const push = (name, data) => info.strategies.push(Object.assign({ name }, data));
+
+  // 策略 1：HEAD，读 Accept-Ranges 与 Content-Length
+  try {
+    const res = await fetch(url, { method: 'HEAD', headers, redirect: 'follow' });
+    const ar = res.headers.get('accept-ranges') || '';
+    const len = Number(res.headers.get('content-length') || 0);
+    info.acceptRanges = ar;
+    info.disposition = res.headers.get('content-disposition') || '';
+    info.chunked = /chunked/i.test(res.headers.get('transfer-encoding') || '');
+    push('HEAD', { status: res.status, acceptRanges: ar, length: len, chunked: info.chunked });
+    if (res.ok && /bytes/i.test(ar) && len > 0) {
+      info.supported = true;
+      info.size = len;
+    }
+  } catch (err) {
+    push('HEAD', { error: String(err.message || err) });
+  }
+
+  // 策略 2：Range 0-0，期望 206 且带 Content-Range
+  try {
+    const res = await fetch(url, {
+      headers: Object.assign({}, headers, { Range: 'bytes=0-0' }),
+      redirect: 'follow',
+    });
+    const cr = res.headers.get('content-range') || '';
+    push('Range0-0', { status: res.status, contentRange: cr });
+    const m = cr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+    if (res.status === 206 && m) {
+      info.supported = true;
+      info.size = Number(m[1]);
+    }
+    if (!info.disposition) info.disposition = res.headers.get('content-disposition') || '';
+    await res.arrayBuffer().catch(() => {});
+  } catch (err) {
+    push('Range0-0', { error: String(err.message || err) });
+  }
+
+  // 策略 3：Range 0-1023，按实际字节数兜底判断
+  if (!info.supported) {
+    try {
+      const res = await fetch(url, {
+        headers: Object.assign({}, headers, { Range: 'bytes=0-1023' }),
+        redirect: 'follow',
+      });
+      const buf = Buffer.from(await res.arrayBuffer());
+      push('Range0-1023', { status: res.status, bytes: buf.length });
+      if (res.status === 206 && buf.length === 1024) info.supported = true;
+    } catch (err) {
+      push('Range0-1023', { error: String(err.message || err) });
+    }
+  }
+  return info;
+}
+
+async function downloadPart(url, headers, start, end, tries = 3) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetch(url, {
+        headers: Object.assign({}, headers, { Range: `bytes=${start}-${end}` }),
+        redirect: 'follow',
+      });
+      if (res.status !== 206) throw new Error('分片响应 HTTP ' + res.status);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const want = end - start + 1;
+      if (buf.length !== want) throw new Error(`分片长度不符 ${buf.length}/${want}`);
+      return buf;
+    } catch (err) {
+      lastErr = err;
+      await sleep(300 * (i + 1));
+    }
+  }
+  throw lastErr || new Error('分片下载失败');
+}
+
+async function downloadByParts(url, headers, size, parts) {
+  const n = Math.max(2, Math.min(RANGE_MAX_PARTS, parts));
+  const chunk = Math.ceil(size / n);
+  const tasks = [];
+  for (let i = 0; i < n; i++) {
+    const start = i * chunk;
+    const end = Math.min(size - 1, start + chunk - 1);
+    if (start > end) break;
+    tasks.push(downloadPart(url, headers, start, end));
+  }
+  const bufs = await Promise.all(tasks);
+  const total = bufs.reduce((a, b) => a + b.length, 0);
+  if (total !== size) throw new Error('分片合并后大小不符');
+  return { buffer: Buffer.concat(bufs), parts: tasks.length };
+}
+
 async function fetchPdf(kind, id) {
   const p = PLATFORM[kind];
   if (!p) throw new Error('不支持的类别');
   const url = `${p.site}/portal/download/${encodeURIComponent(id)}`;
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': UA,
-      'Accept': 'application/pdf,application/octet-stream,*/*',
-      'Referer': `${p.site}/portal/online/${encodeURIComponent(id)}`,
-    },
-    redirect: 'follow',
-  });
-  if (!res.ok) throw new Error('标准全文获取失败 HTTP ' + res.status);
-  const type = res.headers.get('content-type') || '';
-  if (type.indexOf('pdf') === -1) throw new Error('该标准全文尚未公开');
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.slice(0, 4).toString() !== '%PDF') throw new Error('该标准全文尚未公开');
+  const headers = {
+    'User-Agent': UA,
+    'Accept': 'application/pdf,application/octet-stream,*/*',
+    'Referer': `${p.site}/portal/online/${encodeURIComponent(id)}`,
+  };
+
+  const started = Date.now();
+  const probe = await probeRange(url, headers).catch(() => ({ supported: false, strategies: [] }));
+  let buffer = null;
+  let mode = 'single';
+  let parts = 1;
+
+  // 支持分段且文件够大时并行下载；任一环节失败都回退单流
+  if (probe.supported && probe.size >= RANGE_MIN_BYTES) {
+    try {
+      const r = await downloadByParts(url, headers, probe.size, RANGE_PARTS);
+      buffer = r.buffer;
+      parts = r.parts;
+      mode = 'range';
+    } catch (err) {
+      buffer = null;
+    }
+  }
+
+  if (!buffer) {
+    const res = await fetch(url, { headers, redirect: 'follow' });
+    if (!res.ok) throw new Error('标准全文获取失败 HTTP ' + res.status);
+    const type = res.headers.get('content-type') || '';
+    if (type.indexOf('pdf') === -1) throw new Error('该标准全文尚未公开');
+    buffer = Buffer.from(await res.arrayBuffer());
+    if (!probe.disposition) probe.disposition = res.headers.get('content-disposition') || '';
+    if (!probe.size) probe.size = buffer.length;
+  }
+
+  if (buffer.slice(0, 4).toString() !== '%PDF') throw new Error('该标准全文尚未公开');
+
   return {
-    buffer: buf,
-    fileName: fileNameFromCd(res.headers.get('content-disposition'), `${id}.pdf`),
+    buffer,
+    fileName: fileNameFromCd(probe.disposition, `${id}.pdf`),
+    mode,
+    parts,
+    bytes: buffer.length,
+    elapsed: Date.now() - started,
+    probe,
   };
 }
 
@@ -556,8 +696,139 @@ ipcMain.handle('download-standard', async (e, params) => {
     filePath = path.join(dir, name.replace(/\.pdf$/i, `-${String(id).slice(0, 6)}.pdf`));
   }
   fs.writeFileSync(filePath, pdf.buffer);
-  return { ok: true, path: filePath, dir };
+  return {
+    ok: true,
+    path: filePath,
+    dir,
+    mode: pdf.mode,
+    parts: pdf.parts,
+    bytes: pdf.bytes,
+    elapsed: pdf.elapsed,
+  };
 });
+
+// 国标全文分片探测：阅读器的 viewGbImg 实际是一张多页拼图，
+// 官方对图片做过打散/旋转处理，无法直接还原为可读 PDF，这里只做探测与留档。
+ipcMain.handle('gb-probe-text', async (e, payload) => {
+  const { hcno, standard_no, save } = payload || {};
+  if (!hcno) throw new Error('缺少标准标识');
+
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 900,
+    show: false,
+    webPreferences: {
+      plugins: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  win.on('page-title-updated', (evt) => evt.preventDefault());
+
+  try {
+    await win.loadURL(`${BASE}/bzgk/gb/newGbInfo?hcno=${encodeURIComponent(hcno)}`);
+    await sleep(1800);
+    await win.webContents.executeJavaScript(
+      `location.href = '/bzgk/std/showGb?type=online&hcno=${encodeURIComponent(hcno)}&request_locale=zh'; true;`
+    );
+
+    const script = `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      let url = '';
+      for (let i = 0; i < 60; i++) {
+        const pool = performance.getEntriesByType('resource')
+          .map((x) => x.name)
+          .filter((n) => n.indexOf('viewGbImg') !== -1);
+        if (pool.length) {
+          pool.sort((a, b) => b.length - a.length);
+          url = pool[0];
+          break;
+        }
+        await sleep(500);
+      }
+      if (!url) return { ok: false, message: '未探测到全文分片资源' };
+
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) return { ok: false, message: '分片资源获取失败 HTTP ' + res.status };
+      const blob = await res.blob();
+      const bmp = await createImageBitmap(blob);
+      const W = bmp.width;
+      const H = bmp.height;
+
+      let pages = 0;
+      const mm = (document.body.innerText || '').match(/\\/(\\d+)/);
+      if (mm) pages = parseInt(mm[1], 10);
+      if (!pages) pages = 1;
+
+      let cols = 0;
+      let rows = 0;
+      let best = 1e9;
+      for (let c = 1; c <= 8; c++) {
+        const r = Math.ceil(pages / c);
+        if (c * r < pages) continue;
+        if (c * r - pages > 2) continue;
+        const score = Math.abs((H / r) / (W / c) - 1.414);
+        if (score < best) {
+          best = score;
+          cols = c;
+          rows = r;
+        }
+      }
+      if (!cols) {
+        cols = 1;
+        rows = pages;
+      }
+
+      const b64 = await new Promise((ok) => {
+        const fr = new FileReader();
+        fr.onload = () => ok(fr.result.split(',')[1]);
+        fr.readAsDataURL(blob);
+      });
+
+      return {
+        ok: true,
+        width: W,
+        height: H,
+        pages,
+        cols,
+        rows,
+        bytes: blob.size,
+        type: blob.type,
+        b64,
+      };
+    })()`;
+
+    const r = await win.webContents.executeJavaScript(script);
+    if (!r || !r.ok) throw new Error((r && r.message) || '全文分片解析失败');
+
+    let saved = '';
+    if (save === true) {
+      const dir = getDownloadDir();
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const base = safeFileName(`${standard_no || hcno} 全文分片`) || '标准全文分片';
+      saved = uniquePath(dir, base + '.webp');
+      fs.writeFileSync(saved, Buffer.from(r.b64, 'base64'));
+    }
+
+    return {
+      ok: true,
+      width: r.width,
+      height: r.height,
+      pages: r.pages,
+      cols: r.cols,
+      rows: r.rows,
+      bytes: r.bytes,
+      type: r.type,
+      saved,
+      scrambled: true,
+    };
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+  }
+});
+
 
 /* ---------------- 批量下载 ---------------- */
 
@@ -650,6 +921,114 @@ ipcMain.handle('batch-download', async (e, params) => {
 ipcMain.handle('batch-cancel', async () => {
   batchCancelled = true;
   return true;
+});
+
+/* ---------------- 检索结果分片探测 ---------------- */
+
+// 对比不同 pageSize 的返回条数与总页数，并检查相邻页是否重复
+ipcMain.handle('probe-search', async (e, params) => {
+  const p = params || {};
+  const kind = p.kind || 'gb';
+  const keyword = p.keyword || '';
+  const status = p.status || '';
+  const t0 = Date.now();
+  const cases = [];
+
+  if (kind === 'gb') {
+    for (const size of [10, 50, 100]) {
+      const s0 = Date.now();
+      try {
+        const q = new URLSearchParams();
+        q.set('p.p1', '0');
+        q.set('p.p90', 'circulation_date');
+        q.set('p.p91', 'desc');
+        if (keyword) q.set('p.p2', keyword);
+        if (status) q.set('p.p5', status);
+        q.set('page', '1');
+        q.set('pageSize', String(size));
+        const html = await fetchHtml(`${BASE}/bzgk/std/std_list?${q.toString()}`);
+        const r = parseSearch(html);
+        cases.push({
+          pageSize: size,
+          returned: r.results.length,
+          total: r.total,
+          pages: r.pages,
+          ms: Date.now() - s0,
+        });
+      } catch (err) {
+        cases.push({ pageSize: size, error: String(err.message || err) });
+      }
+    }
+    return { ok: true, kind, cases, elapsed: Date.now() - t0 };
+  }
+
+  if (kind === 'hb' || kind === 'db') {
+    const pl = PLATFORM[kind];
+    for (const size of [10, 50, 100, 200]) {
+      const s0 = Date.now();
+      try {
+        const json = await postForm(
+          `${pl.site}/stdQueryList`,
+          {
+            current: '1',
+            size: String(size),
+            key: keyword,
+            ministry: '',
+            industry: '',
+            pubdate: '',
+            date: '',
+            status,
+          },
+          `${pl.site}/stdList`
+        );
+        cases.push({
+          pageSize: size,
+          returned: (json.records || []).length,
+          total: json.total,
+          pages: json.pages,
+          ms: Date.now() - s0,
+        });
+      } catch (err) {
+        cases.push({ pageSize: size, error: String(err.message || err) });
+      }
+    }
+
+    let overlap = 0;
+    try {
+      const a = await searchListPlatform(kind, { keyword, status, page: 1, pageSize: 50 });
+      const b = await searchListPlatform(kind, { keyword, status, page: 2, pageSize: 50 });
+      const set = new Set((a.results || []).map((x) => x.id));
+      overlap = (b.results || []).filter((x) => set.has(x.id)).length;
+    } catch (err) {
+      overlap = -1;
+    }
+    return { ok: true, kind, cases, overlap, elapsed: Date.now() - t0 };
+  }
+
+  if (kind === 'tb') {
+    for (const size of [10, 50]) {
+      const s0 = Date.now();
+      try {
+        const json = await tbPost('/cms-proxy/ms/portal/standardInfo/getPortalStandardList', {
+          pageNo: '1',
+          pageSize: String(size),
+          searchKey: keyword,
+        });
+        const data = json.data || {};
+        cases.push({
+          pageSize: size,
+          returned: (data.rows || []).length,
+          total: data.total || 0,
+          ms: Date.now() - s0,
+        });
+      } catch (err) {
+        cases.push({ pageSize: size, error: String(err.message || err) });
+      }
+    }
+    return { ok: true, kind, cases, elapsed: Date.now() - t0 };
+  }
+
+  throw new Error('该类别暂不支持分片探测');
 });
 
 /* ---------------- IPC ---------------- */

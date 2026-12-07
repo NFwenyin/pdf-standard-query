@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('api', {
   chooseDownloadDir: () => ipcRenderer.invoke('choose-download-dir'),
   openDownloadDir: () => ipcRenderer.invoke('open-download-dir'),
   gbOpen: (params) => ipcRenderer.invoke('gb-open', params),
+  gbProbeText: (params) => ipcRenderer.invoke('gb-probe-text', params),
+  probeSearch: (params) => ipcRenderer.invoke('probe-search', params),
   onFileSaved: (cb) => {
     const handler = (event, p) => cb(p);
     ipcRenderer.on('file-saved', handler);
