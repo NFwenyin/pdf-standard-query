@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>PDF标准文件查询下载</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- 侧边栏 -->
+    <aside class="sidebar">
+      <div class="nav-label">标准分类</div>
+      <nav class="nav" id="cats">
+        <button class="nav-item active" data-cat="gb"><span class="nav-badge">国</span>国家标准</button>
+        <button class="nav-item" data-cat="hb"><span class="nav-badge">行</span>行业标准</button>
+        <button class="nav-item" data-cat="db"><span class="nav-badge">地</span>地方标准</button>
+        <button class="nav-item" data-cat="tb"><span class="nav-badge">团</span>团体标准</button>
+        <button class="nav-item" data-cat="qb"><span class="nav-badge">企</span>企业标准</button>
+        <button class="nav-item" data-cat="gj"><span class="nav-badge">际</span>国际标准</button>
+        <button class="nav-item" data-cat="gw"><span class="nav-badge">外</span>国外标准</button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="dl-card" id="pathBar">
+          <div class="dl-head">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span>下载目录</span>
+          </div>
+          <div class="dl-path" id="pathValue" title="">—</div>
+          <div class="dl-actions">
+            <button class="link-btn" id="pathChoose">更改</button>
+            <button class="link-btn" id="pathOpen">打开</button>
+          </div>
+        </div>
+        <div class="sidebar-source">数据来源 · 全国标准信息公共服务平台</div>
+      </div>
+    </aside>
+
+    <!-- 工作区 -->
+    <main class="workspace">
+      <header class="head">
+        <div class="top-row">
+          <div class="search-box">
+            <svg class="search-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="searchInput" type="text" placeholder="输入标准号或标准名称，例如：GB/T 5907 或 消防" spellcheck="false" />
+            <button id="clearBtn" class="clear-btn" title="清空">×</button>
+          </div>
+          <button id="searchBtn" class="btn-primary">查询</button>
+          <select id="statusFilter" class="select">
+            <option value="">全部状态</option>
+            <option value="现行">现行</option>
+            <option value="即将实施">即将实施</option>
+            <option value="废止">废止</option>
+          </select>
+          <select id="sortFilter" class="select">
+            <option value="circulation_date">按发布日期</option>
+            <option value="implement_date">按实施日期</option>
+            <option value="standard_no">按标准号</option>
+          </select>
+        </div>
+
+        <div class="toolbar-row" id="subbar">
+          <div class="subcats" id="gbTypes">
+            <button class="chip active" data-type="0">全部</button>
+            <button class="chip" data-type="1">强制性 GB</button>
+            <button class="chip" data-type="2">推荐性 GB/T</button>
+            <button class="chip" data-type="3">指导性 GB/Z</button>
+            <button class="chip" data-type="6">外文版</button>
+          </div>
+          <div class="toolbar-right">
+            <span id="resultCount" class="count">共 0 条标准</span>
+            <span class="hint hidden" id="listHint"></span>
+            <div class="batch-inline hidden" id="batchTools">
+              <label class="check-all"><input type="checkbox" id="checkAll" /><span>全选本页</span></label>
+              <span class="sel-count" id="selCount">已选 0 条</span>
+              <button class="tool-btn" id="batchBtn">批量下载</button>
+              <button class="tool-btn" id="allBtn">下载全部结果</button>
+              <button class="tool-btn danger hidden" id="cancelBtn">取消</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <section class="content">
+        <div class="progress-wrap hidden" id="progressWrap">
+          <div class="progress-text" id="progressText"></div>
+          <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+        </div>
+
+        <div class="fail-panel hidden" id="failPanel">
+          <div class="fail-head">
+            <span id="failTitle">部分标准未能下载</span>
+            <button class="link-btn" id="failClose">收起</button>
+          </div>
+          <div class="fail-list" id="failList"></div>
+        </div>
+
+        <div id="list" class="list"></div>
+
+        <div id="empty" class="empty hidden">
+          <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <p>未找到相关标准</p>
+          <span>请检查标准号或名称是否正确</span>
+        </div>
+
+        <div id="loading" class="loading hidden">
+          <span class="spinner"></span> 正在查询…
+        </div>
+
+        <div id="platform" class="platform hidden">
+          <div class="platform-mark">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"></path>
+            </svg>
+          </div>
+          <h3 id="pfTitle">国际标准</h3>
+          <p id="pfDesc">该类标准由官方独立平台提供查询与全文。</p>
+          <div class="platform-actions">
+            <button id="pfOpen" class="btn-primary">在应用内打开查询</button>
+            <button id="pfBrowser" class="btn">在浏览器打开</button>
+          </div>
+          <div class="platform-note">独立平台为官方站点，标准信息与全文以该平台展示为准。</div>
+        </div>
+
+        <div class="pagination" id="pagination">
+          <button id="firstBtn" class="page-btn">首页</button>
+          <button id="prevBtn" class="page-btn">上一页</button>
+          <span class="page-info">第 <input id="pageInput" class="page-input" type="text" inputmode="numeric" /> 页 / 共 <span id="pageTotal">1</span> 页</span>
+          <button id="nextBtn" class="page-btn">下一页</button>
+          <button id="lastBtn" class="page-btn">末页</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 详情抽屉 -->
+  <div id="overlay" class="overlay hidden"></div>
+  <aside id="drawer" class="drawer">
+    <div class="drawer-head">
+      <span class="drawer-title">标准详情</span>
+      <button id="drawerClose" class="drawer-close">×</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
