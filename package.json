@@ -1,12 +1,12 @@
 {
   "name": "pdf-standard-query",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "PDF 标准文件查询下载工具",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder --win nsis --publish never",
-    "release": "electron-builder --win nsis --publish always"
+    "build": "electron-builder --win nsis portable --publish never",
+    "release": "electron-builder --win nsis portable --publish always"
   },
   "author": "NFwenyin",
   "license": "MIT",
@@ -33,7 +33,8 @@
     ],
     "win": {
       "target": [
-        "nsis"
+        "nsis",
+        "portable"
       ],
       "icon": "build/icon.ico"
     },
@@ -45,6 +46,9 @@
       "createStartMenuShortcut": true,
       "shortcutName": "PDF标准文件查询下载",
       "artifactName": "PDF-Standard-Query-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "PDF标准文件查询下载.exe"
     },
     "publish": [
       {

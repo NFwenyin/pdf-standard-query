@@ -96,7 +96,8 @@ html, body {
   word-break: break-all;
 }
 .dl-actions { margin-top: 8px; display: flex; gap: 6px; }
-.login-card { margin-top: 10px; }
+.login-card { margin-top: 0; }
+.login-card + .dl-card { margin-top: 10px; }
 .login-state { margin-left: auto; font-size: 10.5px; color: var(--text-3); }
 .login-state.on { color: #1a7f37; }
 .login-input {
